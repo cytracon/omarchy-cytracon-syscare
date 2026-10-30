@@ -117,7 +117,7 @@ if [[ ":$PATH:" != *":$BIN_DIR:"* ]]; then
 fi
 
 PLUGIN_ID="io.github.cytracon.syscare"
-PLUGIN_URL="https://github.com/cytracon/omarchy-syscare.git"
+PLUGIN_URL="https://github.com/cytracon/omarchy-cytracon-bar-syscare.git"
 PLUGIN_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins/${PLUGIN_ID}"
 if command -v omarchy >/dev/null 2>&1; then
   if [[ -d "$PLUGIN_DIR" ]]; then

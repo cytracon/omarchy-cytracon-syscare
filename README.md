@@ -4,14 +4,14 @@
 
 GTK4 + libadwaita, Python. Replaces the old Ubuntu/Stacer build.
 
-`omarchy install syscare` installs the GTK app **and** enables the bar plugin ([cytracon/omarchy-syscare](https://github.com/cytracon/omarchy-syscare)).
+`omarchy install syscare` installs the GTK app **and** enables the bar plugin ([cytracon/omarchy-cytracon-bar-syscare](https://github.com/cytracon/omarchy-cytracon-bar-syscare)).
 
 ## Install on Omarchy
 
 User-local, no root unless packages are missing:
 
 ```bash
-git clone https://github.com/cytracon/syscare.git
+git clone https://github.com/cytracon/omarchy-cytracon-syscare.git
 cd syscare
 ./install-local.sh
 ```
@@ -69,7 +69,7 @@ syscare --autostart on        # login → tray hidden
 ## Plugin
 
 ```bash
-omarchy plugin add https://github.com/cytracon/omarchy-syscare.git --enable
+omarchy plugin add https://github.com/cytracon/omarchy-cytracon-bar-syscare.git --enable
 ```
 
 The plugin does not ship this GTK app. Left-click opens a status panel; the panel launches `~/.local/bin/syscare`.

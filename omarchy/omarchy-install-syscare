@@ -10,7 +10,7 @@
 set -euo pipefail
 
 PREFIX="${SYSCARE_PREFIX:-$HOME/.local}"
-REPO="${SYSCARE_REPO:-cytracon/syscare}"
+REPO="${SYSCARE_REPO:-cytracon/omarchy-cytracon-syscare}"
 WEB="https://github.com/${REPO}"
 
 log() { printf '\033[36m[syscare]\033[0m %s\n' "$*"; }
