@@ -62,13 +62,34 @@ def _confirm_destructive(
 
 
 class _PageBase:
-    """Mixin: alive flag so background threads don't touch disposed widgets."""
+    """Mixin: alive + active flags so hidden pages stop polling and load lazily."""
 
     _alive: bool = True
+    _active: bool = False
+    _loaded: bool = False
     _timer: int = 0
 
     def _mark_alive(self) -> None:
         self._alive = True
+        self._active = False
+        self._loaded = False
+
+    def set_active(self, active: bool) -> None:
+        was_active = self._active
+        self._active = bool(active) and self._alive
+        if self._active and not was_active:
+            if not self._loaded:
+                self._loaded = True
+                on_first = getattr(self, "_on_first_active", None)
+                if callable(on_first):
+                    GLib.idle_add(lambda: (on_first() and False) if self._alive else False)
+            on_resume = getattr(self, "_on_resume", None)
+            if callable(on_resume):
+                on_resume()
+        elif not self._active and was_active:
+            on_pause = getattr(self, "_on_pause", None)
+            if callable(on_pause):
+                on_pause()
 
     def _idle(self, fn) -> None:
         def wrap() -> bool:
@@ -84,6 +105,7 @@ class _PageBase:
 
     def dispose_timers(self) -> None:
         self._alive = False
+        self._active = False
         t = getattr(self, "_timer", 0) or 0
         if t:
             try:
@@ -228,12 +250,28 @@ class DashboardPage(_PageBase, Gtk.Box):
         self._info_group = Adw.PreferencesGroup(title="System information")
         self._content.append(self._info_group)
         self._info_rows: list[Adw.ActionRow] = []
+        self._info_row_map: dict[str, Adw.ActionRow] = {}
 
         self._disk_group = Adw.PreferencesGroup(title="Storage overview")
         self._content.append(self._disk_group)
+        self._disk_rows: list[Adw.ActionRow] = []
+        self._disk_row_map: dict[str, tuple[Adw.ActionRow, Gtk.ProgressBar, Gtk.Label]] = {}
+        self._refreshing = False
+        self._history_sig: tuple[int, int] | None = None
+        self._history_cache: list[history.HistoryEntry] = []
 
-        self._timer = GLib.timeout_add_seconds(3, self._tick)
-        GLib.idle_add(self.refresh)
+    def _on_resume(self) -> None:
+        if not self._timer:
+            self._timer = GLib.timeout_add_seconds(3, self._tick)
+        self.refresh(quick=True)
+
+    def _on_pause(self) -> None:
+        if self._timer:
+            try:
+                GLib.source_remove(self._timer)
+            except Exception:  # noqa: BLE001
+                pass
+            self._timer = 0
 
     def _card_box(self) -> Gtk.Box:
         card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -319,20 +357,40 @@ class DashboardPage(_PageBase, Gtk.Box):
         return button
 
     def _tick(self) -> bool:
-        if not self._alive:
+        if not self._alive or not self._active:
+            self._timer = 0
             return False
         self.refresh(quick=True)
         return True
 
     def refresh(self, quick: bool = False) -> None:
-        if not self._alive:
+        if not self._alive or self._refreshing:
             return
+        self._refreshing = True
 
         def work() -> None:
-            snap = sysinfo.collect(cpu_interval=0.12 if not quick else 0.0)
-            self._idle(lambda: self._apply(snap))
+            try:
+                snap = sysinfo.collect(cpu_interval=0.12 if not quick else 0.0)
+                self._idle(lambda: self._apply(snap))
+            finally:
+                self._idle(self._clear_refreshing)
 
         threading.Thread(target=work, daemon=True).start()
+
+    def _clear_refreshing(self) -> None:
+        self._refreshing = False
+
+    def _cached_history(self) -> list[history.HistoryEntry]:
+        p = history.history_path()
+        try:
+            st = p.stat()
+            sig = (int(st.st_mtime_ns), int(st.st_size))
+        except OSError:
+            sig = (0, 0)
+        if sig != self._history_sig:
+            self._history_sig = sig
+            self._history_cache = history.list_entries()
+        return self._history_cache
 
     def _apply(self, s: sysinfo.SystemSnapshot) -> None:
         _, cpu_v, cpu_b, cpu_s = self._cpu_bar
@@ -353,7 +411,7 @@ class DashboardPage(_PageBase, Gtk.Box):
         disk_b.set_fraction(min(1.0, disk_percent / 100.0))
         disk_s.set_label(f"{human_bytes(disk_used)} / {human_bytes(disk_total)}")
 
-        entries = history.list_entries()
+        entries = self._cached_history()
         clean_runs = sum(1 for entry in entries if entry.action == "System clean")
         security_checks = sum(
             1
@@ -428,38 +486,60 @@ class DashboardPage(_PageBase, Gtk.Box):
             f"Swap {s.swap_percent:.0f}%"
         )
 
-        # rebuild info rows
-        while self._info_rows:
-            row = self._info_rows.pop()
-            self._info_group.remove(row)
-        for k, v in sysinfo.summary_lines(s):
-            if k in ("CPU usage", "Memory", "Swap", "Load avg"):
-                continue
-            row = Adw.ActionRow(title=k, subtitle=v)
-            self._info_group.add(row)
-            self._info_rows.append(row)
+        # update info rows in-place (avoid recreating Adw.ActionRow widgets every 3s)
+        info_items = [
+            (k, v)
+            for k, v in sysinfo.summary_lines(s)
+            if k not in ("CPU usage", "Memory", "Swap", "Load avg")
+        ]
+        info_keys = [k for k, _ in info_items]
+        if list(self._info_row_map.keys()) != info_keys:
+            while self._info_rows:
+                row = self._info_rows.pop()
+                self._info_group.remove(row)
+            self._info_row_map.clear()
+            for k, v in info_items:
+                row = Adw.ActionRow(title=k, subtitle=v)
+                self._info_group.add(row)
+                self._info_rows.append(row)
+                self._info_row_map[k] = row
+        else:
+            for k, v in info_items:
+                row = self._info_row_map[k]
+                if row.get_subtitle() != v:
+                    row.set_subtitle(v)
 
-        # disks
-        if not hasattr(self, "_disk_rows"):
-            self._disk_rows: list[Adw.ActionRow] = []
-        for r in self._disk_rows:
-            self._disk_group.remove(r)
-        self._disk_rows.clear()
-        for d in s.disks:
-            row = Adw.ActionRow(
-                title=d.mount,
-                subtitle=f"{d.device} · {d.fstype} · {human_bytes(d.used)} / {human_bytes(d.total)}",
-            )
-            bar = Gtk.ProgressBar()
-            bar.set_fraction(min(1.0, d.percent / 100.0))
-            bar.set_valign(Gtk.Align.CENTER)
-            bar.set_size_request(120, -1)
-            row.add_suffix(bar)
-            pct = Gtk.Label(label=f"{d.percent:.0f}%")
-            pct.add_css_class("dim-label")
-            row.add_suffix(pct)
-            self._disk_group.add(row)
-            self._disk_rows.append(row)
+        # update disk rows in-place unless mount list changed
+        disk_keys = [d.mount for d in s.disks]
+        if list(self._disk_row_map.keys()) != disk_keys:
+            for r in self._disk_rows:
+                self._disk_group.remove(r)
+            self._disk_rows.clear()
+            self._disk_row_map.clear()
+            for d in s.disks:
+                row = Adw.ActionRow(
+                    title=d.mount,
+                    subtitle=f"{d.device} · {d.fstype} · {human_bytes(d.used)} / {human_bytes(d.total)}",
+                )
+                bar = Gtk.ProgressBar()
+                bar.set_fraction(min(1.0, d.percent / 100.0))
+                bar.set_valign(Gtk.Align.CENTER)
+                bar.set_size_request(120, -1)
+                row.add_suffix(bar)
+                pct = Gtk.Label(label=f"{d.percent:.0f}%")
+                pct.add_css_class("dim-label")
+                row.add_suffix(pct)
+                self._disk_group.add(row)
+                self._disk_rows.append(row)
+                self._disk_row_map[d.mount] = (row, bar, pct)
+        else:
+            for d in s.disks:
+                row, bar, pct = self._disk_row_map[d.mount]
+                sub = f"{d.device} · {d.fstype} · {human_bytes(d.used)} / {human_bytes(d.total)}"
+                if row.get_subtitle() != sub:
+                    row.set_subtitle(sub)
+                bar.set_fraction(min(1.0, d.percent / 100.0))
+                pct.set_label(f"{d.percent:.0f}%")
 
 
 # ── Cleaner ────────────────────────────────────────────────────────────────
@@ -527,8 +607,8 @@ class CleanerPage(_PageBase, Gtk.Box):
         self._list.set_vexpand(True)
         scroll.set_child(self._list)
 
-        # Instant skeleton, then measure sizes
-        GLib.idle_add(self.scan)
+    def _on_first_active(self) -> None:
+        self.scan()
 
     def scan(self) -> None:
         if not self._alive:
@@ -829,12 +909,24 @@ class ProcessesPage(_PageBase, Gtk.Box):
             col.set_expand(expand)
             self._view.append_column(col)
         scroll.set_child(self._view)
+        self._refreshing = False
 
-        self._timer = GLib.timeout_add_seconds(4, self._tick)
-        GLib.idle_add(self.refresh)
+    def _on_resume(self) -> None:
+        if not self._timer:
+            self._timer = GLib.timeout_add_seconds(4, self._tick)
+        self.refresh()
+
+    def _on_pause(self) -> None:
+        if self._timer:
+            try:
+                GLib.source_remove(self._timer)
+            except Exception:  # noqa: BLE001
+                pass
+            self._timer = 0
 
     def _tick(self) -> bool:
-        if not self._alive:
+        if not self._alive or not self._active:
+            self._timer = 0
             return False
         self.refresh()
         return True
@@ -852,30 +944,37 @@ class ProcessesPage(_PageBase, Gtk.Box):
         return self._filter in name.lower() or self._filter in user.lower() or self._filter in pid
 
     def refresh(self) -> None:
-        if not self._alive:
+        if not self._alive or self._refreshing:
             return
+        self._refreshing = True
 
         def work() -> None:
-            rows = processes.list_processes()
+            try:
+                rows = processes.list_processes()
 
-            def ui() -> None:
-                self._rows = rows
-                self._model.clear()
-                for r in rows:
-                    self._model.append(
-                        [
-                            r.pid,
-                            r.name,
-                            r.user,
-                            f"{r.cpu:.1f}",
-                            f"{r.mem:.1f}",
-                            r.status,
-                        ]
-                    )
+                def ui() -> None:
+                    self._rows = rows
+                    self._model.clear()
+                    for r in rows:
+                        self._model.append(
+                            [
+                                r.pid,
+                                r.name,
+                                r.user,
+                                f"{r.cpu:.1f}",
+                                f"{r.mem:.1f}",
+                                r.status,
+                            ]
+                        )
 
-            self._idle(ui)
+                self._idle(ui)
+            finally:
+                self._idle(self._clear_refreshing)
 
         threading.Thread(target=work, daemon=True).start()
+
+    def _clear_refreshing(self) -> None:
+        self._refreshing = False
 
     def _selected_pid(self) -> int | None:
         sel = self._view.get_selection()
@@ -979,7 +1078,8 @@ class ServicesPage(_PageBase, Gtk.Box):
         self._err.set_visible(False)
         self.append(self._err)
 
-        GLib.idle_add(self.refresh)
+    def _on_first_active(self) -> None:
+        self.refresh()
 
     def _on_user(self, btn: Gtk.CheckButton) -> None:
         self._user_mode = btn.get_active()
@@ -1081,7 +1181,9 @@ class StartupPage(_PageBase, Gtk.Box):
         self._list.set_margin_end(16)
         self._list.set_margin_bottom(16)
         scroll.set_child(self._list)
-        GLib.idle_add(self.refresh)
+
+    def _on_first_active(self) -> None:
+        self.refresh()
 
     def refresh(self) -> None:
         if not self._alive:
@@ -1241,10 +1343,22 @@ class ResourcesPage(_PageBase, Gtk.Box):
             col.append(graph)
             setattr(self, f"_graph_{key}", graph)
 
-        self._timer = GLib.timeout_add(1000, self._tick)
+    def _on_resume(self) -> None:
+        if not self._timer:
+            self._timer = GLib.timeout_add(1000, self._tick)
+        self._tick()
+
+    def _on_pause(self) -> None:
+        if self._timer:
+            try:
+                GLib.source_remove(self._timer)
+            except Exception:  # noqa: BLE001
+                pass
+            self._timer = 0
 
     def _tick(self) -> bool:
-        if not self._alive:
+        if not self._alive or not self._active:
+            self._timer = 0
             return False
         s = self._mon.sample()
         self._labels["cpu"].set_label(f"{s.cpu:.0f}%")
@@ -1330,7 +1444,9 @@ class UninstallerPage(_PageBase, Gtk.Box):
             col.set_sort_column_id(i)
             self._view.append_column(col)
         scroll.set_child(self._stack)
-        GLib.idle_add(self.refresh)
+
+    def _on_first_active(self) -> None:
+        self.refresh()
 
     def _on_search(self, entry: Gtk.SearchEntry) -> None:
         self._filter = (entry.get_text() or "").lower()

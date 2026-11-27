@@ -34,6 +34,17 @@ def _confirm(parent: Gtk.Widget, heading: str, body: str, label: str, callback) 
 
 class _AsyncPage:
     _alive = True
+    _active = False
+    _loaded = False
+
+    def set_active(self, active: bool) -> None:
+        was_active = self._active
+        self._active = bool(active) and self._alive
+        if self._active and not was_active and not self._loaded:
+            self._loaded = True
+            on_first = getattr(self, "_on_first_active", None)
+            if callable(on_first):
+                GLib.idle_add(lambda: (on_first() and False) if self._alive else False)
 
     def _start(self, work, done) -> None:
         def runner() -> None:
@@ -54,6 +65,7 @@ class _AsyncPage:
 
     def dispose_timers(self) -> None:
         self._alive = False
+        self._active = False
 
 
 class SecurityPage(_AsyncPage, Gtk.Box):
@@ -92,13 +104,16 @@ class SecurityPage(_AsyncPage, Gtk.Box):
         self._list.set_margin_end(16)
         self._list.set_margin_bottom(16)
         scroll.set_child(self._list)
-        GLib.idle_add(self.run_audit)
+        self._hardening_busy = False
+
+    def _on_first_active(self) -> None:
+        self.run_audit(log_history=False)
 
     def _clear(self) -> None:
         while row := self._list.get_row_at_index(0):
             self._list.remove(row)
 
-    def run_audit(self) -> None:
+    def run_audit(self, *, log_history: bool = True) -> None:
         self._status.set_label("Auditing Linux security posture…")
 
         def done(result, error) -> None:
@@ -111,7 +126,7 @@ class SecurityPage(_AsyncPage, Gtk.Box):
                 for check in checks
                 if check.status == "warning" and check.id in security.hardening_ids()
             ]
-            self._harden.set_sensitive(bool(self._hardening_warnings))
+            self._harden.set_sensitive(bool(self._hardening_warnings) and not self._hardening_busy)
             self._clear()
             for check in checks:
                 row = Adw.ActionRow(title=check.title, subtitle=check.detail)
@@ -121,7 +136,8 @@ class SecurityPage(_AsyncPage, Gtk.Box):
                 self._list.append(row)
             warnings = sum(1 for check in checks if check.status == "warning")
             self._status.set_label(f"Audit complete · {warnings} item(s) need review")
-            history.add_entry("Security audit", "warning" if warnings else "ok", self._status.get_label(), details={"warnings": warnings})
+            if log_history:
+                history.add_entry("Security audit", "warning" if warnings else "ok", self._status.get_label(), details={"warnings": warnings})
 
         self._start(security.audit, done)
 
@@ -148,16 +164,24 @@ class SecurityPage(_AsyncPage, Gtk.Box):
         self._start(security.quick_malware_scan, done)
 
     def apply_hardening(self) -> None:
+        if self._hardening_busy:
+            return
         ids = list(self._hardening_warnings)
         if not ids:
             _toast(self._toast, "Recommended hardening is already applied")
             return
 
         def execute() -> None:
+            if self._hardening_busy:
+                return
+            self._hardening_busy = True
+            self._harden.set_sensitive(False)
             self._status.set_label("Applying selected privacy and kernel hardening…")
 
             def done(result, error) -> None:
+                self._hardening_busy = False
                 if error:
+                    self._harden.set_sensitive(bool(self._hardening_warnings))
                     self._status.set_label(error)
                     return
                 applied, errors = result
@@ -219,7 +243,8 @@ class UpdaterPage(_AsyncPage, Gtk.Box):
         check.add_css_class("suggested-action")
         check.connect("clicked", lambda *_: self.refresh())
         bar.append(check)
-        metadata = Gtk.Button(label="Sync pacman databases")
+        metadata = Gtk.Button(label="Refresh lists (safe)")
+        metadata.set_tooltip_text("Runs checkupdates safely without risking Pacman partial upgrades")
         metadata.connect("clicked", lambda *_: self.refresh_metadata())
         bar.append(metadata)
         install = Gtk.Button(label="Install selected")
@@ -255,7 +280,9 @@ class UpdaterPage(_AsyncPage, Gtk.Box):
         stack.add_named(self._empty, "empty")
         self._stack = stack
         scroll.set_child(stack)
-        GLib.idle_add(self.refresh)
+
+    def _on_first_active(self) -> None:
+        self.refresh()
 
     def _toggle(self, _renderer, path: str) -> None:
         iterator = self._model.get_iter(path)
@@ -327,7 +354,13 @@ class UpdaterPage(_AsyncPage, Gtk.Box):
             self._start(lambda: updater.install_updates(selected), done)
 
         packages = ", ".join(item.package for item in selected[:20])
-        _confirm(self, "Install selected updates?", f"{packages}\n\nPacman and Omarchy updates may request administrator authentication.", "Install", execute)
+        has_pacman = any(item.manager == "Pacman" for item in selected)
+        note = (
+            "\n\nNote: Pacman updates run a full system upgrade (`pacman -Syu`) to avoid broken partial upgrades."
+            if has_pacman
+            else ""
+        )
+        _confirm(self, "Install selected updates?", f"{packages}{note}\n\nPacman and Omarchy updates may request administrator authentication.", "Install", execute)
 
 
 class StoragePage(_AsyncPage, Gtk.Box):
@@ -540,7 +573,9 @@ class NetworkPage(_AsyncPage, Gtk.Box):
             column.set_expand(expand)
             view.append_column(column)
         scroll.set_child(view)
-        GLib.idle_add(self.refresh)
+
+    def _on_first_active(self) -> None:
+        self.refresh()
 
     def refresh(self) -> None:
         self._status.set_label("Reading connections and Wi-Fi profiles…")
@@ -615,7 +650,9 @@ class SchedulesPage(_AsyncPage, Gtk.Box):
         self.append(actions)
         self._status = Gtk.Label(label="", xalign=0, wrap=True)
         self.append(self._status)
-        GLib.idle_add(self.refresh)
+
+    def _on_first_active(self) -> None:
+        self.refresh()
 
     def refresh(self) -> None:
         status = scheduler.get_status()
@@ -643,9 +680,10 @@ class SchedulesPage(_AsyncPage, Gtk.Box):
         self._start(callback, done)
 
 
-class HistoryPage(Gtk.Box):
+class HistoryPage(_AsyncPage, Gtk.Box):
     def __init__(self, toast: Adw.ToastOverlay | None = None):
         Gtk.Box.__init__(self, orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self._alive = True
         self._toast = toast
         bar = Gtk.Box(spacing=8, margin_top=12, margin_bottom=8, margin_start=16, margin_end=16)
         self.append(bar)
@@ -668,7 +706,9 @@ class HistoryPage(Gtk.Box):
             column.set_expand(expand)
             view.append_column(column)
         scroll.set_child(view)
-        GLib.idle_add(self.refresh)
+
+    def _on_first_active(self) -> None:
+        self.refresh()
 
     def refresh(self) -> None:
         self._model.clear()

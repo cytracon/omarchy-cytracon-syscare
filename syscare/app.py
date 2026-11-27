@@ -215,13 +215,31 @@ class MainWindow(Adw.ApplicationWindow):
 
         # Close → tray (not quit)
         self.connect("close-request", self._on_close_request)
+        self.connect("notify::visible", self._on_visible_changed)
+        self._active_page_id: str = "dashboard"
+        self._sync_page_activity()
+
+    def _on_visible_changed(self, *_args) -> None:
+        self._sync_page_activity()
+
+    def _sync_page_activity(self) -> None:
+        visible = bool(self.is_visible())
+        for pid, page in self._pages.items():
+            fn = getattr(page, "set_active", None)
+            if callable(fn):
+                try:
+                    fn(visible and pid == self._active_page_id)
+                except Exception:  # noqa: BLE001
+                    log.exception("set_active failed for %s", pid)
 
     def _on_nav(self, _list: Gtk.ListBox, row: Gtk.ListBoxRow | None) -> None:
         if row is None:
             return
         page_id = row.get_name()
         if page_id:
+            self._active_page_id = page_id
             self._stack.set_visible_child_name(page_id)
+            self._sync_page_activity()
 
     def show_page(self, page_id: str) -> None:
         for i in range(64):
@@ -232,7 +250,9 @@ class MainWindow(Adw.ApplicationWindow):
                 self._nav.select_row(row)
                 break
         if page_id in self._pages:
+            self._active_page_id = page_id
             self._stack.set_visible_child_name(page_id)
+            self._sync_page_activity()
 
     def hide_to_tray(self) -> None:
         tray = self._app._tray
@@ -241,11 +261,13 @@ class MainWindow(Adw.ApplicationWindow):
             self._app._tray_quit()
             return
         self.set_visible(False)
+        self._sync_page_activity()
         log.info("hidden to tray")
 
     def reveal_from_tray(self) -> None:
         self.set_visible(True)
         self.present()
+        self._sync_page_activity()
 
     def _on_close_request(self, *_args) -> bool:
         """True = stop default close (keep app running in tray)."""
@@ -285,6 +307,7 @@ class SysCareApp(Adw.Application):
         self._start_hidden = start_hidden
         self._no_tray = no_tray
         self._stats_timer = 0
+        self._stats_busy = False
         self._hold_token = None
 
     def do_startup(self) -> None:  # noqa: N802
@@ -309,7 +332,7 @@ class SysCareApp(Adw.Application):
                 on_ready=self._on_tray_ready,
             )
             if self._tray.start():
-                self._stats_timer = GLib.timeout_add_seconds(3, self._tick_stats)
+                self._stats_timer = GLib.timeout_add_seconds(10, self._tick_stats)
                 # if watcher never answers, fall back after a few seconds
                 GLib.timeout_add_seconds(12, self._tray_ready_timeout)
             else:
@@ -322,19 +345,16 @@ class SysCareApp(Adw.Application):
         self.set_accels_for_action("app.quit", ["<primary>q"])
 
     def do_activate(self) -> None:  # noqa: N802
+        if self._start_hidden and self._tray is not None:
+            # Stay completely windowless in --tray mode until user clicks Show
+            # or tray registration times out after 12s (saves RAM and CPU).
+            if self._tray.available:
+                self._start_hidden = False
+                log.info("started hidden in tray (window deferred)")
+            return
         if self._window is None:
             self._window = MainWindow(self)
-        if self._start_hidden and self._tray is not None:
-            # Only hide when tray is actually registered with the watcher.
-            # Until then show the window; _on_tray_ready may re-hide.
-            if self._tray.available:
-                self._window.set_visible(False)
-                self._start_hidden = False
-            else:
-                self._window.present()
-                # keep _start_hidden until tray ready or timeout
-        else:
-            self._window.present()
+        self._window.reveal_from_tray()
 
     def do_shutdown(self) -> None:  # noqa: N802
         if self._stats_timer:
@@ -350,23 +370,21 @@ class SysCareApp(Adw.Application):
     def _on_tray_ready(self, ok: bool) -> None:
         if ok:
             log.info("tray ready for close-to-tray")
-            # Honor deferred --tray / --start-hidden
-            if self._start_hidden and self._window is not None:
-                self._window.set_visible(False)
+            if self._start_hidden:
                 self._start_hidden = False
+                if self._window is not None:
+                    self._window.hide_to_tray()
         else:
             log.warning("tray not ready — close will quit instead of hide")
-            if self._start_hidden and self._window is not None:
-                # Keep window visible so the process is not invisible
-                self._window.present()
-                self._start_hidden = False
 
     def _tray_ready_timeout(self) -> bool:
         if self._tray is not None and not self._tray.available:
             log.warning("tray registration timeout — close-to-tray disabled")
-            if self._start_hidden and self._window is not None:
-                self._window.present()
+            if self._start_hidden:
                 self._start_hidden = False
+                if self._window is None:
+                    self._window = MainWindow(self)
+                self._window.reveal_from_tray()
         return False
 
     def _tray_show(self) -> None:
@@ -402,6 +420,9 @@ class SysCareApp(Adw.Application):
     def _tick_stats(self) -> bool:
         if self._tray is None:
             return False
+        if self._stats_busy:
+            return True
+        self._stats_busy = True
 
         def work() -> None:
             try:
@@ -410,13 +431,21 @@ class SysCareApp(Adw.Application):
                 cpu = float(psutil.cpu_percent(interval=None))
                 mem = psutil.virtual_memory()
 
-                def ui() -> None:
+                def ui() -> bool:
+                    self._stats_busy = False
                     if self._tray:
                         self._tray.update_stats(cpu, mem.percent, mem.used, mem.total)
+                    return False
 
                 GLib.idle_add(ui)
             except Exception as e:  # noqa: BLE001
                 log.debug("stats: %s", e)
+
+                def reset() -> bool:
+                    self._stats_busy = False
+                    return False
+
+                GLib.idle_add(reset)
 
         threading.Thread(target=work, daemon=True).start()
         return True

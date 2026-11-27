@@ -45,7 +45,8 @@ class CleanerCatalogueTests(unittest.TestCase):
                 targets = cleaner.scan_targets_structure_only()
             exposed = {str(path) for target in targets for path in target.paths}
             self.assertIn(str(chrome_http), exposed)
-            self.assertIn(str(chrome_sw), exposed)
+            # Chrome Service Worker caches must never be purged (protects WhatsApp / session isolator)
+            self.assertNotIn(str(chrome_sw), exposed)
             self.assertIn(str(yay), exposed)
             self.assertIn(str(playwright), exposed)
             self.assertIn(str(mise), exposed)
@@ -137,7 +138,7 @@ class StorageTests(unittest.TestCase):
             self.assertFalse(payload.exists())
             self.assertTrue(cache.exists())
 
-    def test_root_batch_wipes_pacman_cache_dir_not_sc(self) -> None:
+    def test_root_batch_trims_pacman_cache_with_paccache(self) -> None:
         target = cleaner.CleanTarget(
             id="pacman-cache",
             title="Pacman Package Cache",
@@ -155,14 +156,15 @@ class StorageTests(unittest.TestCase):
 
         with mock.patch("syscare.cleaner.run_privileged", side_effect=fake_privileged), mock.patch(
             "syscare.cleaner._pacman_cache_size", return_value=0
-        ), mock.patch("syscare.cleaner.os.geteuid", return_value=1):
+        ), mock.patch("syscare.cleaner.which", return_value="/usr/bin/paccache"), mock.patch(
+            "syscare.cleaner.os.geteuid", return_value=1
+        ):
             results = cleaner._clean_root_batch([target])
         self.assertEqual(len(results), 1)
         self.assertTrue(results[0].ok)
         script = captured.get("script", "")
-        self.assertNotIn(" -Sc ", script)
-        self.assertIn("find '/var/cache/pacman/pkg'", script)
-        self.assertIn("rm -rf", script)
+        self.assertIn("paccache' -rk2", script)
+        self.assertNotIn("rm -rf", script)
 
 
 class UpdaterTests(unittest.TestCase):

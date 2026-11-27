@@ -245,10 +245,13 @@ class TrayIcon:
         self._emit_sni("NewToolTip")
 
     def update_stats(self, cpu: float, mem_percent: float, mem_used: int, mem_total: int) -> None:
-        self._label_cpu = (
+        label = (
             f"CPU {cpu:.0f}% · RAM {mem_percent:.0f}% "
             f"({human_bytes(mem_used)} / {human_bytes(mem_total)})"
         )
+        if label == self._label_cpu:
+            return
+        self._label_cpu = label
         self.set_tooltip(f"{__app_name__}\n{self._label_cpu}")
         self._revision += 1
         self._emit_menu_layout()
@@ -430,7 +433,7 @@ class TrayIcon:
             "OverlayIconPixmap": GLib.Variant("a(iiay)", []),
             "ToolTip": GLib.Variant(
                 "(sa(iiay)ss)",
-                (self._icon_name, self._icon_pixmaps, __app_name__, self._tooltip),
+                (self._icon_name, [], __app_name__, self._tooltip),
             ),
         }
         return mapping.get(name)

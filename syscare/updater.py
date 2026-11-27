@@ -121,15 +121,19 @@ def _list_flatpak_updates() -> tuple[list[UpdateItem], list[str]]:
 
 
 def refresh_metadata() -> UpdateResult:
-    pacman = which("pacman")
-    if not pacman:
-        return UpdateResult(False, "pacman not found")
+    """Safely refresh update metadata without running bare `pacman -Sy` (avoids partial upgrades)."""
+    checkupdates = which("checkupdates")
+    if not checkupdates:
+        return UpdateResult(False, "checkupdates not found (install pacman-contrib)")
     try:
-        result = run_privileged([pacman, "-Sy"], timeout=900)
+        result = run([checkupdates, "--nocolor"], timeout=90)
     except Exception as exc:  # noqa: BLE001
         return UpdateResult(False, str(exc))
+    if result.returncode in (0, 2):
+        count = len([ln for ln in (result.stdout or "").splitlines() if ln.strip()])
+        return UpdateResult(True, f"Update list refreshed safely ({count} Pacman update(s))")
     output = (result.stderr or result.stdout or "").strip()
-    return UpdateResult(result.returncode == 0, output[-1000:] or "Pacman databases synced")
+    return UpdateResult(False, output[-1000:] or "checkupdates failed")
 
 
 def install_updates(items: list[UpdateItem]) -> UpdateResult:
@@ -143,13 +147,15 @@ def install_updates(items: list[UpdateItem]) -> UpdateResult:
     try:
         pacman_packages = by_manager.get("Pacman", [])
         if pacman_packages:
+            # Always perform a full system upgrade (-Syu) on Arch/Omarchy;
+            # partial upgrades (`pacman -S pkg` without `-yu`) break shared libraries.
             pacman = which("pacman") or "pacman"
             result = run_privileged(
-                [pacman, "-S", "--noconfirm", "--needed", "--", *pacman_packages],
+                [pacman, "-Syu", "--noconfirm"],
                 timeout=3600,
             )
             ok = ok and result.returncode == 0
-            messages.append((result.stderr or result.stdout or "Pacman update finished").strip()[-1200:])
+            messages.append((result.stderr or result.stdout or "Pacman full upgrade finished").strip()[-1200:])
         if by_manager.get("Omarchy"):
             omarchy = which("omarchy")
             if not omarchy:
@@ -166,7 +172,7 @@ def install_updates(items: list[UpdateItem]) -> UpdateResult:
                 ok = False
                 messages.append("No AUR helper (yay/paru) found")
             else:
-                result = run([helper, "-S", "--noconfirm", "--", *aur_packages], timeout=3600)
+                result = run([helper, "-Sua", "--noconfirm", "--", *aur_packages], timeout=3600)
                 ok = ok and result.returncode == 0
                 messages.append((result.stderr or result.stdout or "AUR update finished").strip()[-1200:])
         flatpak_packages = by_manager.get("Flatpak", [])
