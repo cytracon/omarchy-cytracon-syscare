@@ -352,7 +352,7 @@ def _browser_targets() -> list[CleanTarget]:
                 CleanTarget(
                     id=f"browser-{_slug(browser.get('key'))}",
                     title=f"{name} cache",
-                    description="HTTP/code/GPU/service-worker caches; no cookies, history or saved sessions",
+                    description="HTTP/code/GPU caches; no cookies, history, service workers or saved sessions",
                     paths=present,
                     selected=False,
                     category="Browsers",
@@ -617,15 +617,6 @@ def _clean_root_batch(targets: list[CleanTarget]) -> list[CleanResult]:
             apt = which("apt-get") or which("apt") or "apt-get"
             script_lines.append(f"{sh_quote(apt)} clean")
             script_lines.append(f"rc=$?; echo SYSCARE_RC:{tid}:$rc")
-        elif t.kind == "pkgcache":
-            paccache = which("paccache")
-            if paccache:
-                script_lines.append(f"{sh_quote(paccache)} -rk2")
-                script_lines.append(f"rc=$?; echo SYSCARE_RC:{tid}:$rc")
-            else:
-                pacman = which("pacman") or "pacman"
-                script_lines.append(f"{sh_quote(pacman)} -Sc --noconfirm")
-                script_lines.append(f"rc=$?; echo SYSCARE_RC:{tid}:$rc")
         elif t.kind == "journal":
             jctl = which("journalctl") or "journalctl"
             script_lines.append(f"{sh_quote(jctl)} --vacuum-size=50M")
@@ -710,7 +701,7 @@ def _clean_root_batch(targets: list[CleanTarget]) -> list[CleanResult]:
         elif t.kind == "pkgcache":
             after = _pacman_cache_size()
             freed = max(0, before_sizes.get(t.id, 0) - after)
-            results.append(CleanResult(t.id, True, "Pacman cache trimmed (kept latest 2)", freed))
+            results.append(CleanResult(t.id, True, "Pacman cache cleaned", freed))
         elif t.kind == "journal":
             after = _journal_size()
             freed = max(0, before_sizes.get(t.id, 0) - after)
@@ -744,17 +735,6 @@ def _clean_root_step_local(t: CleanTarget) -> CleanResult:
         if r.returncode != 0:
             return CleanResult(t.id, False, (r.stderr or r.stdout or "apt clean failed")[:400], 0)
         return CleanResult(t.id, True, "APT cache cleaned", max(0, before - _apt_cache_size()))
-    if t.kind == "pkgcache":
-        before = t.size
-        paccache = which("paccache")
-        if paccache:
-            r = run([paccache, "-rk2"], timeout=180)
-        else:
-            pacman = which("pacman") or "pacman"
-            r = run([pacman, "-Sc", "--noconfirm"], timeout=180)
-        if r.returncode != 0:
-            return CleanResult(t.id, False, (r.stderr or r.stdout or "pacman cache clean failed")[:400], 0)
-        return CleanResult(t.id, True, "Pacman cache trimmed (kept latest 2)", max(0, before - _pacman_cache_size()))
     if t.kind == "journal":
         jctl = which("journalctl")
         if not jctl:

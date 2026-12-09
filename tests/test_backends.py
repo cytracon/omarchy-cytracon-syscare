@@ -138,11 +138,12 @@ class StorageTests(unittest.TestCase):
             self.assertFalse(payload.exists())
             self.assertTrue(cache.exists())
 
-    def test_root_batch_trims_pacman_cache_with_paccache(self) -> None:
+    def test_root_batch_wipes_pacman_cache_directory(self) -> None:
         target = cleaner.CleanTarget(
             id="pacman-cache",
             title="Pacman Package Cache",
             description="",
+            size=1024,
             paths=[Path("/var/cache/pacman/pkg")],
             needs_root=True,
             selected=True,
@@ -162,9 +163,12 @@ class StorageTests(unittest.TestCase):
             results = cleaner._clean_root_batch([target])
         self.assertEqual(len(results), 1)
         self.assertTrue(results[0].ok)
+        self.assertEqual(results[0].message, "Pacman cache cleaned")
+        self.assertEqual(results[0].freed, 1024)
         script = captured.get("script", "")
-        self.assertIn("paccache' -rk2", script)
-        self.assertNotIn("rm -rf", script)
+        self.assertIn("find '/var/cache/pacman/pkg' -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +", script)
+        self.assertNotIn("paccache", script)
+        self.assertNotIn("pacman' -Sc", script)
 
 
 class UpdaterTests(unittest.TestCase):
