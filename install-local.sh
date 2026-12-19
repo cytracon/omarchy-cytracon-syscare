@@ -10,6 +10,10 @@ ICON_BASE="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor"
 LIB_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/syscare"
 APP_ID="com.bbachmann.syscare"
 PKG_NAME="syscare"
+ALREADY_INSTALLED=0
+if [[ -e "$BIN_DIR/${PKG_NAME}" || -d "$LIB_DIR/${PKG_NAME}" ]]; then
+  ALREADY_INSTALLED=1
+fi
 
 echo "==> SysCare ${PKG_NAME} (Omarchy / Arch, user-local)"
 mkdir -p "$BIN_DIR" "$APP_DIR" "$LIB_DIR" "$LIB_DIR/icons"
@@ -121,8 +125,9 @@ PLUGIN_URL="https://github.com/cytracon/omarchy-cytracon-bar-syscare.git"
 PLUGIN_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins/${PLUGIN_ID}"
 if command -v omarchy >/dev/null 2>&1; then
   if [[ -d "$PLUGIN_DIR" ]]; then
-    omarchy plugin enable "$PLUGIN_ID" --section right >/dev/null 2>&1 || true
-    echo "==> Bar plugin $PLUGIN_ID enabled"
+    echo "==> Bar plugin $PLUGIN_ID already installed (keeping current bar state)"
+  elif (( ALREADY_INSTALLED )); then
+    echo "==> Bar plugin $PLUGIN_ID not installed (skipping on update)"
   elif omarchy plugin add "$PLUGIN_URL" --enable --yes; then
     omarchy bar move "$PLUGIN_ID" --section right >/dev/null 2>&1 || true
     echo "==> Bar plugin $PLUGIN_ID installed"
